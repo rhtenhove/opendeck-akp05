@@ -1,0 +1,63 @@
+# Fork-only (see FORK.md): merge ambiso/opendeck-akp05 main into this main
+# every day, check it, push it, and publish the rolling release.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge upstream main
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/ambiso/opendeck-akp05.git
+          git fetch --no-tags upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already contains upstream main ($(git rev-parse --short upstream/main))."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit upstream/main; then
+            git merge --abort
+            echo "::error::upstream main does not merge cleanly; merge it by hand (FORK.md)"
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - uses: cachix/install-nix-action@v31
+        if: steps.merge.outputs.changed == 'true'
+      - name: Check the merge (build, tests, rustfmt, clippy, audit)
+        if: steps.merge.outputs.changed == 'true'
+        run: nix flake check --print-build-logs
+      # Fails when upstream changed a file under .github/workflows/: the
+      # workflow token may not push those. Merge that one by hand (FORK.md).
+      - name: Push
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin HEAD:main
+
+  # A push made with the workflow token starts no other workflow, so the
+  # release is called from here rather than left to fork-release's push trigger.
+  release:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    uses: ./.github/workflows/fork-release.yml
+    permissions:
+      contents: write
