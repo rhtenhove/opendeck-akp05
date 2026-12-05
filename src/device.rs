@@ -39,6 +39,10 @@ fn full_strip_format(size: (usize, usize)) -> ImageFormat {
 /// Initializes a device and listens for events
 pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     log::info!("Running device task for {:?}", candidate);
+    // LOCAL PATCH (raw-jpeg): the literal tag in this line is also how a
+    // sender can tell, from this binary, that the patch is in (the comparison
+    // itself compiles to immediates, so the tag appears nowhere else).
+    log::info!("Raw JPEG pass-through on: keys tagged akp05-raw go out untouched");
 
     let initialize = async {
         let device = connect(&candidate).await?;
@@ -291,6 +295,20 @@ pub async fn handle_set_image(
                 return Ok(()); // Not a fatal error, enough to just log it
             }
 
+            // LOCAL PATCH (raw-jpeg): a key JPEG tagged by its sender as already
+            // in the panel's format goes out as it is, without the decode,
+            // resize, rotate and re-encode below.
+            if !is_encoder && raw_tagged(&body) {
+                match strip_raw_tag(&body) {
+                    Some(raw) => {
+                        device.write_image(position, &raw).await?;
+                        device.flush().await?;
+                    }
+                    None => log::error!("Raw image refused: over {RAW_MAX} bytes"),
+                }
+                return Ok(());
+            }
+
             let image = load_from_memory_with_format(body.as_slice(), image::ImageFormat::Jpeg)?;
 
             if let Some(strip) = encoder_strip {
@@ -330,6 +348,34 @@ pub async fn handle_set_image(
     }
 
     Ok(())
+}
+
+// LOCAL PATCH (raw-jpeg). A sender that has already made the panel's image --
+// baseline JPEG, the key's native size, rotated as the panel draws it -- marks
+// it with a JPEG comment segment holding RAW_TAG straight after the SOI marker.
+// The comment survives anything that passes the data URL along untouched (as
+// OpenDeck does), and is cut out here so the firmware gets a plain JPEG.
+// Tagged images over the firmware's buffer are refused rather than re-encoded:
+// they are pre-rotated, so the normal path would draw them upside down.
+const RAW_TAG: &[u8] = b"akp05-raw";
+// The MSD-Pro's buffer: 10,209 bytes measured to draw whole, 10,416 not.
+const RAW_MAX: usize = 10209;
+// FF D8 (SOI), FF FE (COM), two length bytes counting themselves, the tag.
+const RAW_HEAD: usize = 6 + RAW_TAG.len();
+
+fn raw_tagged(body: &[u8]) -> bool {
+    body.len() > RAW_HEAD
+        && body[..4] == [0xFF, 0xD8, 0xFF, 0xFE]
+        && u16::from_be_bytes([body[4], body[5]]) as usize == 2 + RAW_TAG.len()
+        && &body[6..RAW_HEAD] == RAW_TAG
+}
+
+/// The JPEG without the tag comment, or None if it is over the panel's buffer.
+fn strip_raw_tag(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len() - RAW_HEAD + 2);
+    out.extend_from_slice(&body[..2]);
+    out.extend_from_slice(&body[RAW_HEAD..]);
+    (out.len() <= RAW_MAX).then_some(out)
 }
 
 /// One continuous strip canvas per connection, with a quarter for each dial.
@@ -598,6 +644,40 @@ mod tests {
                 .into_rgb8();
             assert_eq!(frame.view(0, 15, 200, 100).to_image(), image);
         }
+    }
+
+    fn tagged(jpeg_rest: &[u8]) -> Vec<u8> {
+        let mut body = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, (2 + RAW_TAG.len()) as u8];
+        body.extend_from_slice(RAW_TAG);
+        body.extend_from_slice(jpeg_rest);
+        body
+    }
+
+    #[test]
+    fn raw_tag_is_recognised_and_cut_out() {
+        let body = tagged(&[0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9]);
+        assert!(raw_tagged(&body));
+        assert_eq!(
+            strip_raw_tag(&body).unwrap(),
+            [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9]
+        );
+    }
+
+    #[test]
+    fn untagged_and_other_comments_take_the_normal_path() {
+        assert!(!raw_tagged(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]));
+        let mut other = tagged(&[0xFF, 0xD9]);
+        other[6] = b'x';
+        assert!(!raw_tagged(&other));
+        assert!(!raw_tagged(&tagged(&[])[..RAW_HEAD]));
+    }
+
+    #[test]
+    fn oversized_raw_images_are_refused() {
+        let fits = tagged(&vec![0; RAW_MAX - 2]);
+        assert!(strip_raw_tag(&fits).is_some());
+        let over = tagged(&vec![0; RAW_MAX - 1]);
+        assert!(strip_raw_tag(&over).is_none());
     }
 
     #[test]
